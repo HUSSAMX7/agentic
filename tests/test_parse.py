@@ -37,7 +37,7 @@ def test_cache_path_changes_when_source_changes(tmp_path: Path) -> None:
     source = tmp_path / "rfp.txt"
     source.write_text("one", encoding="utf-8")
     first = cache_path(source, tmp_path / "cache")
-    source.write_text("two", encoding="utf-8")
+    source.write_text("two-changed", encoding="utf-8")
     second = cache_path(source, tmp_path / "cache")
     assert first != second
     assert first.suffix == ".md"

@@ -20,6 +20,7 @@ from harness.config import load_settings
 from harness.llm import create_client
 from harness.parse import read_document
 from harness.plan import format_plan
+from harness.registry import create_registry, register_agent, update_agent_status
 from harness.tools import TOOL_DEFINITIONS, execute_tool
 from harness.workspace import prepare_workspace
 
@@ -46,12 +47,15 @@ async def run_cli(args: argparse.Namespace) -> None:
     _cache_input_documents(workspace, settings)
 
     thread = create_thread(instructions)
+    registry = create_registry()
+    agent = register_agent(registry, thread, role="main")
     client = create_client(settings["api_key"])
     request = build_task_request(task, extra)
     totals = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
 
     print("Task run started.")
     print(f"Thread: {thread['id']}")
+    print(f"Agent: {agent['agent_id']} ({agent['role']})")
     print(f"Model: {settings['model']}")
     print(f"Workspace: {workspace['root']}")
     print(f"Task: {settings['task_path']}")
@@ -76,16 +80,33 @@ async def run_cli(args: argparse.Namespace) -> None:
             _add_usage(totals, usage)
             _print_usage(usage, totals)
 
-    text, _usages, steps = await run_task(
-        thread,
-        request,
-        client=client,
-        model=settings["model"],
-        tools=TOOL_DEFINITIONS,
-        execute_tool=execute,
-        max_steps=args.max_steps or settings["max_steps"],
-        on_step=on_step,
+    task_handle = asyncio.create_task(
+        run_task(
+            thread,
+            request,
+            client=client,
+            model=settings["model"],
+            tools=TOOL_DEFINITIONS,
+            execute_tool=execute,
+            max_steps=args.max_steps or settings["max_steps"],
+            on_step=on_step,
+        )
     )
+    update_agent_status(
+        registry,
+        agent["agent_id"],
+        "running",
+        task_handle=task_handle,
+    )
+    try:
+        text, _usages, steps = await task_handle
+    except asyncio.CancelledError:
+        update_agent_status(registry, agent["agent_id"], "cancelled", error="cancelled")
+        raise
+    except Exception as exc:
+        update_agent_status(registry, agent["agent_id"], "failed", error=str(exc))
+        raise
+    update_agent_status(registry, agent["agent_id"], "completed", result=text)
 
     elapsed = time.perf_counter() - started
     print()
