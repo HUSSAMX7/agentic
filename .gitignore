@@ -1,0 +1,11 @@
+.venv/
+.env
+.ocr/
+.ocr_cache/
+.parse_cache/
+workspace/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
