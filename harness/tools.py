@@ -24,16 +24,14 @@ UPDATE_PLAN_TOOL = {
     "name": "update_plan",
     "description": (
         "Create or replace the current task plan and track progress. "
-        "Use this tool for complex or multi-stage work before and during execution. "
-        "Skip it for simple, direct tasks. "
-        "Send the full plan on every call, including unchanged tasks. "
-        "You may add tasks, rewrite them, or reorder them when new information appears. "
-        "Each task needs a short step description and a status: pending, in_progress, or completed. "
-        "Keep exactly one task in_progress while work is underway. "
-        "Mark a task completed only after it is actually done, then set the next task to in_progress. "
-        "Do not create a one-step plan such as a single 'do the task' item. "
-        "Split complex work into meaningful stages and dependencies. "
-        "This tool stores the latest plan in run state; it does not write files by itself."
+        "Provide the complete updated plan, including unchanged steps. "
+        "Each step requires a short description and a status: "
+        "pending, in_progress, or completed. "
+        "Keep exactly one step in_progress while work is underway. "
+        "Mark steps completed only when their work is actually done. "
+        "You can add, remove, split, rewrite, or reorder steps. "
+        "Do not create single-step plans. "
+        "Mark all steps completed when the work is finished."
     ),
     "parameters": {
         "type": "object",
