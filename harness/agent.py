@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import inspect
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -13,7 +15,8 @@ from harness.llm import OnDelta, create_response, stream_response
 
 StreamFn = Callable[..., Awaitable[tuple[str, dict[str, int] | None]]]
 ResponseFn = Callable[..., Awaitable[dict[str, Any]]]
-ToolFn = Callable[[str, str], str]
+ToolFn = Callable[[str, str], Any]
+FinishFn = Callable[[str], Awaitable[str | None]]
 
 
 def load_instructions(path: Path) -> str:
@@ -91,6 +94,7 @@ async def run_task(
     response_fn: ResponseFn | None = None,
     max_steps: int = 16,
     on_step: Callable[[int, dict[str, Any]], None] | None = None,
+    on_before_finish: FinishFn | None = None,
 ) -> tuple[str, list[dict[str, int]], int]:
     request = request.strip()
     if not request:
@@ -100,6 +104,7 @@ async def run_task(
     usages: list[dict[str, int]] = []
 
     for step in range(1, max_steps + 1):
+        thread["completed_history"] = copy.deepcopy(thread["history"])
         result = await _call_response(
             thread,
             client=client,
@@ -115,12 +120,20 @@ async def run_task(
 
         function_calls = result.get("function_calls") or []
         if not function_calls:
-            return result.get("text") or "", usages, step
+            text = result.get("text") or ""
+            if on_before_finish is not None:
+                follow_up = await on_before_finish(text)
+                if follow_up:
+                    thread["history"].append({"role": "user", "content": follow_up})
+                    continue
+            return text, usages, step
         if execute_tool is None:
             raise RuntimeError("The model requested a tool, but no tool executor is configured.")
 
         for call in function_calls:
             output = execute_tool(call.get("name") or "", call.get("arguments") or "{}")
+            if inspect.isawaitable(output):
+                output = await output
             thread["history"].append(
                 {
                     "type": "function_call_output",
@@ -128,6 +141,7 @@ async def run_task(
                     "output": output,
                 }
             )
+        thread["completed_history"] = copy.deepcopy(thread["history"])
 
     raise RuntimeError(f"Task did not finish within {max_steps} model calls.")
 

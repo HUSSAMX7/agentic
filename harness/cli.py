@@ -20,8 +20,14 @@ from harness.config import load_settings
 from harness.llm import create_client
 from harness.parse import read_document
 from harness.plan import format_plan
-from harness.registry import create_registry, register_agent, update_agent_status
-from harness.tools import TOOL_DEFINITIONS, execute_tool
+from harness.registry import create_registry, get_agent, register_agent, update_agent_status
+from harness.spawn import (
+    add_agent_usage,
+    collect_undelivered_children,
+    shutdown_agents,
+    total_usage,
+)
+from harness.tools import dispatch_tool, tools_for_role
 from harness.workspace import prepare_workspace
 
 
@@ -48,37 +54,30 @@ async def run_cli(args: argparse.Namespace) -> None:
 
     thread = create_thread(instructions)
     registry = create_registry()
-    agent = register_agent(registry, thread, role="main")
+    agent = register_agent(registry, thread, role="main", task_name="main")
     client = create_client(settings["api_key"])
     request = build_task_request(task, extra)
-    totals = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
 
     print("Task run started.")
     print(f"Thread: {thread['id']}")
-    print(f"Agent: {agent['agent_id']} ({agent['role']})")
+    print(f"Agent: {agent['agent_id']} parent=- task=main status={agent['status']}")
     print(f"Model: {settings['model']}")
     print(f"Workspace: {workspace['root']}")
     print(f"Task: {settings['task_path']}")
     print(f"Max steps: {args.max_steps or settings['max_steps']}")
     print()
 
-    def execute(name: str, arguments: str) -> str:
-        print(f"[tool] {name}")
-        result = execute_tool(name, arguments, workspace, settings, thread)
-        _print_tool_details(name, arguments, thread)
-        return result
-
-    def on_step(step: int, result: dict) -> None:
-        calls = result.get("function_calls") or []
-        if calls:
-            names = ", ".join(call.get("name") or "?" for call in calls)
-            print(f"[step {step}] tool calls: {names}")
-        else:
-            print(f"[step {step}] final response")
-        usage = result.get("usage")
-        if usage:
-            _add_usage(totals, usage)
-            _print_usage(usage, totals)
+    runtime = {
+        "registry": registry,
+        "agent_id": agent["agent_id"],
+        "role": "main",
+        "workspace": workspace,
+        "settings": settings,
+        "client": client,
+        "model": settings["model"],
+        "execute_tool_factory": _make_execute,
+        "on_step_factory": _make_on_step,
+    }
 
     task_handle = asyncio.create_task(
         run_task(
@@ -86,10 +85,11 @@ async def run_cli(args: argparse.Namespace) -> None:
             request,
             client=client,
             model=settings["model"],
-            tools=TOOL_DEFINITIONS,
-            execute_tool=execute,
+            tools=tools_for_role("main"),
+            execute_tool=_make_execute(runtime),
             max_steps=args.max_steps or settings["max_steps"],
-            on_step=on_step,
+            on_step=_make_on_step(runtime),
+            on_before_finish=lambda _text: collect_undelivered_children(runtime),
         )
     )
     update_agent_status(
@@ -98,31 +98,74 @@ async def run_cli(args: argparse.Namespace) -> None:
         "running",
         task_handle=task_handle,
     )
+    agent["started_at"] = started
     try:
         text, _usages, steps = await task_handle
+        update_agent_status(registry, agent["agent_id"], "completed", result=text)
     except asyncio.CancelledError:
         update_agent_status(registry, agent["agent_id"], "cancelled", error="cancelled")
         raise
     except Exception as exc:
         update_agent_status(registry, agent["agent_id"], "failed", error=str(exc))
         raise
-    update_agent_status(registry, agent["agent_id"], "completed", result=text)
+    finally:
+        await shutdown_agents(registry)
+        agent["finished_at"] = time.perf_counter()
 
     elapsed = time.perf_counter() - started
+    totals = total_usage(registry)
     print()
     print(format_plan(thread.get("plan")))
     print()
     print(text or "(empty response)")
     print()
     print(f"Finished in {steps} model call(s).")
+    _print_registry_summary(registry)
     print(
-        "[tokens] cumulative "
+        "[tokens] total "
         f"input={totals['input_tokens']} "
         f"output={totals['output_tokens']} "
         f"total={totals['total_tokens']}"
     )
     print(f"[time] {elapsed:.1f}s")
     print(f"Outputs: {workspace['outputs']}")
+
+
+def _make_execute(runtime: dict):
+    async def execute(name: str, arguments: str) -> str:
+        agent = get_agent(runtime["registry"], runtime["agent_id"])
+        print(
+            f"[tool] agent={agent['agent_id']} parent={agent.get('parent_id') or '-'} "
+            f"task={agent.get('task_name') or '-'} name={name}"
+        )
+        result = await dispatch_tool(name, arguments, runtime)
+        _print_tool_details(name, arguments, agent["thread"])
+        return result
+
+    return execute
+
+
+def _make_on_step(runtime: dict):
+    def on_step(step: int, result: dict) -> None:
+        agent = get_agent(runtime["registry"], runtime["agent_id"])
+        calls = result.get("function_calls") or []
+        prefix = (
+            f"[step {step}] agent={agent['agent_id']} "
+            f"parent={agent.get('parent_id') or '-'} "
+            f"task={agent.get('task_name') or '-'} "
+            f"status={agent['status']}"
+        )
+        if calls:
+            names = ", ".join(call.get("name") or "?" for call in calls)
+            print(f"{prefix} tool calls: {names}")
+        else:
+            print(f"{prefix} final response")
+        usage = result.get("usage")
+        if usage:
+            add_agent_usage(agent, [usage])
+            _print_usage(usage, agent, total_usage(runtime["registry"]))
+
+    return on_step
 
 
 def _parse_args() -> argparse.Namespace:
@@ -184,22 +227,30 @@ def _argument_path(arguments: str) -> str:
     return ""
 
 
-def _add_usage(totals: dict[str, int], usage: dict[str, int]) -> None:
-    totals["input_tokens"] += usage["input_tokens"]
-    totals["output_tokens"] += usage["output_tokens"]
-    totals["total_tokens"] += usage["total_tokens"]
-
-
-def _print_usage(usage: dict[str, int], totals: dict[str, int]) -> None:
+def _print_usage(usage: dict[str, int], agent: dict, totals: dict[str, int]) -> None:
+    agent_usage = agent.get("usage") or usage
     print(
         "[tokens] "
+        f"agent={agent['agent_id']} "
         f"input={usage['input_tokens']} "
         f"output={usage['output_tokens']} "
         f"total={usage['total_tokens']} "
-        f"| cumulative input={totals['input_tokens']} "
-        f"output={totals['output_tokens']} "
-        f"total={totals['total_tokens']}"
+        f"| agent-total={agent_usage['total_tokens']} "
+        f"| all-agents={totals['total_tokens']}"
     )
+
+
+def _print_registry_summary(registry: dict) -> None:
+    for agent in registry.values():
+        usage = agent.get("usage") or {}
+        started = agent.get("started_at")
+        finished = agent.get("finished_at")
+        elapsed = (finished - started) if started and finished else 0.0
+        print(
+            f"[agent] id={agent['agent_id']} parent={agent.get('parent_id') or '-'} "
+            f"task={agent.get('task_name') or '-'} status={agent['status']} "
+            f"tokens={usage.get('total_tokens', 0)} time={elapsed:.1f}s"
+        )
 
 
 def _configure_stdio() -> None:

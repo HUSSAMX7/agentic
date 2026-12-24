@@ -10,6 +10,7 @@ from dotenv import load_dotenv
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_INSTRUCTIONS_PATH = PROJECT_ROOT / "prompts" / "main_agent.md"
 DEFAULT_RUNTIME_PATH = PROJECT_ROOT / "prompts" / "runtime.md"
+DEFAULT_SUB_AGENT_PATH = PROJECT_ROOT / "prompts" / "sub_agent.md"
 DEFAULT_TASK_PATH = PROJECT_ROOT / "prompts" / "task.md"
 DEFAULT_PARSE_CACHE_DIR = PROJECT_ROOT / ".parse_cache"
 DEFAULT_WORKSPACE_DIR = PROJECT_ROOT / "workspace"
@@ -49,12 +50,15 @@ def load_settings(
         "llama_parse_api_key": llama_parse_api_key,
         "instructions_path": instructions_path or DEFAULT_INSTRUCTIONS_PATH,
         "runtime_path": DEFAULT_RUNTIME_PATH,
+        "sub_agent_path": DEFAULT_SUB_AGENT_PATH,
         "task_path": task_path or DEFAULT_TASK_PATH,
         "parse_cache_dir": Path(os.getenv("PARSE_CACHE_DIR", DEFAULT_PARSE_CACHE_DIR)),
         "workspace_dir": Path(os.getenv("WORKSPACE_DIR", DEFAULT_WORKSPACE_DIR)),
         "documents_path": DEFAULT_DOCUMENTS_PATH,
         "document_paths": load_document_paths(DEFAULT_DOCUMENTS_PATH),
         "max_steps": int(os.getenv("MAX_STEPS", "32")),
+        "max_sub_agents": int(os.getenv("MAX_SUB_AGENTS", "3")),
+        "sub_agent_max_steps": int(os.getenv("SUB_AGENT_MAX_STEPS", "16")),
     }
 
 

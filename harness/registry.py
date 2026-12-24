@@ -15,6 +15,7 @@ def register_agent(
     *,
     role: str,
     parent_id: str | None = None,
+    task_name: str | None = None,
 ) -> dict:
     agent_id = thread.get("id")
     if not agent_id:
@@ -28,11 +29,14 @@ def register_agent(
         "agent_id": agent_id,
         "parent_id": parent_id,
         "role": role,
+        "task_name": task_name,
         "status": "pending",
         "thread": thread,
         "task_handle": None,
         "result": None,
         "error": None,
+        "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+        "delivered": False,
     }
     registry[agent_id] = agent
     return agent

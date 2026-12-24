@@ -10,6 +10,8 @@ def test_load_settings_reads_required_env(monkeypatch: pytest.MonkeyPatch, tmp_p
     monkeypatch.setenv("OPENAI_MODEL", "gpt-test")
     monkeypatch.setenv("LLAMA_PARSE_API_KEY", "llx-test")
     monkeypatch.delenv("MAX_STEPS", raising=False)
+    monkeypatch.delenv("MAX_SUB_AGENTS", raising=False)
+    monkeypatch.delenv("SUB_AGENT_MAX_STEPS", raising=False)
     instructions = tmp_path / "agent.md"
     instructions.write_text("hello", encoding="utf-8")
 
@@ -20,6 +22,8 @@ def test_load_settings_reads_required_env(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert settings["llama_parse_api_key"] == "llx-test"
     assert settings["instructions_path"] == instructions
     assert settings["max_steps"] == 32
+    assert settings["max_sub_agents"] == 3
+    assert settings["sub_agent_max_steps"] == 16
 
 
 def test_load_settings_requires_api_key_and_model(
