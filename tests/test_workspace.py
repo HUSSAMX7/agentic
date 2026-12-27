@@ -59,6 +59,7 @@ def test_workspace_tools_read_cached_text_and_write_outputs(tmp_path: Path) -> N
         workspace,
         settings,
         run_state,
+        role="main",
     )
 
     assert "inputs/notes.md" in listing
@@ -79,6 +80,7 @@ def test_write_file_allows_work_and_nested_folders(tmp_path: Path) -> None:
         workspace,
         settings,
         {},
+        role="main",
     )
     updated = execute_tool(
         "write_file",
@@ -86,6 +88,7 @@ def test_write_file_allows_work_and_nested_folders(tmp_path: Path) -> None:
         workspace,
         settings,
         {},
+        role="main",
     )
     content = execute_tool(
         "read_file",
@@ -110,6 +113,7 @@ def test_write_file_rejects_inputs_and_workspace_root(tmp_path: Path) -> None:
         workspace,
         settings,
         {},
+        role="main",
     )
     root_result = execute_tool(
         "write_file",
@@ -117,6 +121,7 @@ def test_write_file_rejects_inputs_and_workspace_root(tmp_path: Path) -> None:
         workspace,
         settings,
         {},
+        role="main",
     )
 
     assert "read-only" in inputs_result

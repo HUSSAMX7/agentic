@@ -14,7 +14,7 @@ from harness.spawn import (
     total_usage,
     wait_agent,
 )
-from harness.tools import dispatch_tool, tools_for_role
+from harness.tools import dispatch_apply_patch, dispatch_tool, tools_for_role
 
 
 def _workspace(tmp_path: Path) -> dict:
@@ -39,7 +39,6 @@ def _settings(tmp_path: Path, **overrides) -> dict:
     settings = {
         "parse_cache_dir": tmp_path / "cache",
         "sub_agent_path": Path("prompts/sub_agent.md"),
-        "max_sub_agents": 3,
         "sub_agent_max_steps": 16,
         "max_steps": 8,
     }
@@ -109,7 +108,14 @@ def _runtime(tmp_path: Path, response_fn, **settings_overrides) -> dict:
 
         return on_step
 
+    def execute_patch_factory(current: dict):
+        async def execute_patch(call: dict) -> dict:
+            return dispatch_apply_patch(call, current)
+
+        return execute_patch
+
     runtime["execute_tool_factory"] = execute_tool_factory
+    runtime["execute_patch_factory"] = execute_patch_factory
     runtime["on_step_factory"] = on_step_factory
     return runtime
 
@@ -186,6 +192,7 @@ async def test_two_children_run_concurrently(tmp_path: Path) -> None:
     running = 0
     max_running = 0
     release = asyncio.Event()
+    both_started = asyncio.Event()
     spawned: list[str] = []
 
     async def fake_response(*, instructions, history, tools):
@@ -193,6 +200,8 @@ async def test_two_children_run_concurrently(tmp_path: Path) -> None:
         if _is_child(instructions):
             running += 1
             max_running = max(max_running, running)
+            if running == 2:
+                both_started.set()
             await release.wait()
             running -= 1
             return _final("child-ok")
@@ -207,7 +216,7 @@ async def test_two_children_run_concurrently(tmp_path: Path) -> None:
                 f"call_spawn_{len(spawned) + 1}",
             )
         if not release.is_set():
-            await asyncio.sleep(0)
+            await asyncio.wait_for(both_started.wait(), timeout=2)
             release.set()
             return _final("parent-finished")
         return _final("parent-finished")
@@ -314,7 +323,89 @@ def test_sanitize_history_drops_unpaired_function_calls() -> None:
         {"type": "function_call", "call_id": "open", "name": "spawn_agent", "arguments": "{}"},
     ]
     cleaned = snapshot_completed_history({"history": history})
+    patch_cleaned = snapshot_completed_history(
+        {
+            "history": [
+                {"role": "user", "content": "start"},
+                {
+                    "type": "apply_patch_call",
+                    "call_id": "open_patch",
+                    "operation": {"type": "update_file", "path": "work/a.md", "diff": "@@\n"},
+                },
+            ]
+        }
+    )
     assert cleaned == [{"role": "user", "content": "start"}]
+    assert patch_cleaned == [{"role": "user", "content": "start"}]
+
+
+@pytest.mark.asyncio
+async def test_child_loop_can_manage_work_files_and_cannot_write_outputs(
+    tmp_path: Path,
+) -> None:
+    child_steps = {"count": 0}
+
+    async def fake_response(*, instructions, history, tools):
+        if _is_child(instructions):
+            child_steps["count"] += 1
+            if child_steps["count"] == 1:
+                patch_call = {
+                    "type": "apply_patch_call",
+                    "call_id": "child_create",
+                    "operation": {
+                        "type": "create_file",
+                        "path": "work/child_loop.md",
+                        "diff": "+مسودة الطفل\n",
+                    },
+                }
+                return {
+                    "text": "",
+                    "output": [patch_call],
+                    "function_calls": [],
+                    "apply_patch_calls": [patch_call],
+                }
+            if child_steps["count"] == 2:
+                return _tool_call(
+                    "write_file",
+                    {"path": "outputs/final.md", "content": "ممنوع"},
+                    "child_output",
+                )
+            return _final("child-wrote-work")
+        if not any(
+            item.get("type") == "function_call" and item.get("name") == "spawn_agent"
+            for item in history
+        ):
+            return _tool_call(
+                "spawn_agent",
+                {"task_name": "draft", "message": "Write a work note.", "fork_turns": "none"},
+                "spawn_writer",
+            )
+        return _final("parent-done")
+
+    runtime = _runtime(tmp_path, fake_response)
+    parent = get_agent(runtime["registry"], runtime["agent_id"])
+    text, _usages, _steps = await run_task(
+        parent["thread"],
+        "Do the work.",
+        tools=tools_for_role("main"),
+        execute_tool=runtime["execute_tool_factory"](runtime),
+        execute_patch=runtime["execute_patch_factory"](runtime),
+        response_fn=fake_response,
+        on_before_finish=lambda _text: collect_undelivered_children(runtime),
+    )
+    child = list_children(runtime["registry"], parent["agent_id"])[0]
+    await shutdown_agents(runtime["registry"])
+
+    assert text == "parent-done"
+    assert child["status"] == "completed"
+    assert "مسودة الطفل" in (runtime["workspace"]["work"] / "child_loop.md").read_text(encoding="utf-8")
+    assert not (runtime["workspace"]["outputs"] / "final.md").exists()
+    child_outputs = [
+        item.get("output")
+        for item in child["thread"]["history"]
+        if item.get("type") == "function_call_output"
+    ]
+    assert any("work/" in str(output) for output in child_outputs)
 
 
 @pytest.mark.asyncio
@@ -333,6 +424,11 @@ async def test_child_cannot_call_forbidden_tools(tmp_path: Path) -> None:
 
     write_result = await dispatch_tool(
         "write_file",
+        {"path": "work/child.md", "content": "shared draft"},
+        child_runtime,
+    )
+    outputs_result = await dispatch_tool(
+        "write_file",
         {"path": "outputs/hack.md", "content": "nope"},
         child_runtime,
     )
@@ -342,12 +438,21 @@ async def test_child_cannot_call_forbidden_tools(tmp_path: Path) -> None:
         child_runtime,
     )
 
-    assert "Tool not allowed" in write_result
+    assert "Wrote work/child.md" in write_result
+    assert "work/" in outputs_result
     assert "Tool not allowed" in spawn_result
+    assert (runtime["workspace"]["work"] / "child.md").read_text(encoding="utf-8") == "shared draft"
     assert not (runtime["workspace"]["outputs"] / "hack.md").exists()
-    assert tools_for_role("sub") == [
-        tool for tool in tools_for_role("main") if tool["name"] in {"update_plan", "list_files", "read_file"}
-    ]
+    child_names = {tool.get("name") for tool in tools_for_role("sub") if tool.get("name")}
+    assert child_names == {
+        "update_plan",
+        "list_files",
+        "read_file",
+        "search_files",
+        "write_file",
+    }
+    assert {"type": "apply_patch"} in tools_for_role("main")
+    assert {"type": "apply_patch"} in tools_for_role("sub")
 
 
 @pytest.mark.asyncio
@@ -404,13 +509,13 @@ async def test_wait_agent_returns_result_failure_and_cancellation(tmp_path: Path
 
 
 @pytest.mark.asyncio
-async def test_sub_agent_limits_and_step_budget(tmp_path: Path) -> None:
+async def test_sub_agent_step_budget(tmp_path: Path) -> None:
     async def fake_response(*, instructions, history, tools):
         if _is_child(instructions):
             return _tool_call("list_files", {}, "loop")
         return _final("unused")
 
-    runtime = _runtime(tmp_path, fake_response, max_sub_agents=1, sub_agent_max_steps=2)
+    runtime = _runtime(tmp_path, fake_response, sub_agent_max_steps=2)
     first = await dispatch_tool(
         "spawn_agent",
         {"task_name": "one", "message": "loop forever", "fork_turns": "none"},
@@ -418,15 +523,20 @@ async def test_sub_agent_limits_and_step_budget(tmp_path: Path) -> None:
     )
     second = await dispatch_tool(
         "spawn_agent",
-        {"task_name": "two", "message": "should fail", "fork_turns": "none"},
+        {"task_name": "two", "message": "also allowed", "fork_turns": "none"},
         runtime,
     )
     child = json.loads(await wait_agent(runtime, {"agent_id": json.loads(first)["agent_id"]}))
+    second_child = json.loads(
+        await wait_agent(runtime, {"agent_id": json.loads(second)["agent_id"]})
+    )
     await shutdown_agents(runtime["registry"])
 
-    assert "Sub-agent limit reached" in second
+    assert "agent_id" in json.loads(second)
     assert child["status"] == "failed"
+    assert second_child["status"] == "failed"
     assert "2 model calls" in (child["error"] or "")
+    assert "2 model calls" in (second_child["error"] or "")
 
 
 @pytest.mark.asyncio

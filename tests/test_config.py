@@ -10,8 +10,8 @@ def test_load_settings_reads_required_env(monkeypatch: pytest.MonkeyPatch, tmp_p
     monkeypatch.setenv("OPENAI_MODEL", "gpt-test")
     monkeypatch.setenv("LLAMA_PARSE_API_KEY", "llx-test")
     monkeypatch.delenv("MAX_STEPS", raising=False)
-    monkeypatch.delenv("MAX_SUB_AGENTS", raising=False)
     monkeypatch.delenv("SUB_AGENT_MAX_STEPS", raising=False)
+    monkeypatch.delenv("OPENAI_REASONING_EFFORT", raising=False)
     instructions = tmp_path / "agent.md"
     instructions.write_text("hello", encoding="utf-8")
 
@@ -21,9 +21,34 @@ def test_load_settings_reads_required_env(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert settings["model"] == "gpt-test"
     assert settings["llama_parse_api_key"] == "llx-test"
     assert settings["instructions_path"] == instructions
-    assert settings["max_steps"] == 32
-    assert settings["max_sub_agents"] == 3
-    assert settings["sub_agent_max_steps"] == 16
+    assert settings["max_steps"] == 80
+    assert settings["sub_agent_max_steps"] == 80
+    assert settings["reasoning_effort"] is None
+
+
+def test_load_settings_reads_optional_reasoning_effort(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("OPENAI_MODEL", "gpt-test")
+    monkeypatch.setenv("LLAMA_PARSE_API_KEY", "llx-test")
+    monkeypatch.setenv("OPENAI_REASONING_EFFORT", "HIGH")
+
+    settings = load_settings(env_file=tmp_path / "missing.env")
+
+    assert settings["reasoning_effort"] == "high"
+
+
+def test_load_settings_rejects_invalid_reasoning_effort(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("OPENAI_MODEL", "gpt-test")
+    monkeypatch.setenv("LLAMA_PARSE_API_KEY", "llx-test")
+    monkeypatch.setenv("OPENAI_REASONING_EFFORT", "ultra")
+
+    with pytest.raises(RuntimeError, match="OPENAI_REASONING_EFFORT"):
+        load_settings(env_file=tmp_path / "missing.env")
 
 
 def test_load_settings_requires_api_key_and_model(

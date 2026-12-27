@@ -15,6 +15,7 @@ DEFAULT_TASK_PATH = PROJECT_ROOT / "prompts" / "task.md"
 DEFAULT_PARSE_CACHE_DIR = PROJECT_ROOT / ".parse_cache"
 DEFAULT_WORKSPACE_DIR = PROJECT_ROOT / "workspace"
 DEFAULT_DOCUMENTS_PATH = PROJECT_ROOT / "documents.txt"
+ALLOWED_REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 
 def load_settings(
@@ -57,9 +58,21 @@ def load_settings(
         "documents_path": DEFAULT_DOCUMENTS_PATH,
         "document_paths": load_document_paths(DEFAULT_DOCUMENTS_PATH),
         "max_steps": int(os.getenv("MAX_STEPS", "32")),
-        "max_sub_agents": int(os.getenv("MAX_SUB_AGENTS", "3")),
         "sub_agent_max_steps": int(os.getenv("SUB_AGENT_MAX_STEPS", "16")),
+        "reasoning_effort": load_reasoning_effort(),
     }
+
+
+def load_reasoning_effort() -> str | None:
+    value = os.getenv("OPENAI_REASONING_EFFORT", "").strip().lower()
+    if not value:
+        return None
+    if value not in ALLOWED_REASONING_EFFORTS:
+        allowed = ", ".join(ALLOWED_REASONING_EFFORTS)
+        raise RuntimeError(
+            f"Invalid OPENAI_REASONING_EFFORT={value!r}. Use one of: {allowed}."
+        )
+    return value
 
 
 def load_document_paths(path: Path) -> list[Path]:

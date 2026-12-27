@@ -178,3 +178,214 @@ async def test_run_task_continues_until_the_model_stops_calling_tools() -> None:
         "call_id": "call_1",
         "output": "inputs/rfp.pdf",
     }
+
+
+@pytest.mark.asyncio
+async def test_run_task_executes_apply_patch_only_response() -> None:
+    thread = create_thread("system prompt")
+    calls: list[dict] = []
+
+    async def fake_response(*, instructions, history, tools):
+        calls.append({"history": list(history), "tools": tools})
+        if len(calls) == 1:
+            patch_call = {
+                "type": "apply_patch_call",
+                "call_id": "call_patch_1",
+                "status": "completed",
+                "operation": {
+                    "type": "create_file",
+                    "path": "outputs/notes.md",
+                    "diff": "+مرحبا\n",
+                },
+            }
+            return {
+                "text": "",
+                "output": [patch_call],
+                "function_calls": [],
+                "apply_patch_calls": [patch_call],
+            }
+        return {
+            "text": "patched",
+            "output": [{"type": "message", "role": "assistant", "content": "patched"}],
+            "function_calls": [],
+            "apply_patch_calls": [],
+        }
+
+    executed: list[str] = []
+
+    def execute_patch(call: dict) -> dict:
+        executed.append(call["call_id"])
+        return {"status": "completed", "output": "Created outputs/notes.md"}
+
+    text, _usages, steps = await run_task(
+        thread,
+        "Create the notes.",
+        tools=[{"type": "apply_patch"}],
+        execute_patch=execute_patch,
+        response_fn=fake_response,
+    )
+
+    assert text == "patched"
+    assert steps == 2
+    assert executed == ["call_patch_1"]
+    assert thread["history"][-2] == {
+        "type": "apply_patch_call_output",
+        "call_id": "call_patch_1",
+        "status": "completed",
+        "output": "Created outputs/notes.md",
+    }
+
+
+@pytest.mark.asyncio
+async def test_run_task_executes_mixed_function_and_patch_calls_in_order() -> None:
+    thread = create_thread("system prompt")
+    order: list[str] = []
+    calls = {"count": 0}
+
+    async def fake_response(*, instructions, history, tools):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            function_call = {
+                "type": "function_call",
+                "call_id": "call_fn",
+                "name": "read_file",
+                "arguments": '{"path":"work/draft.md"}',
+            }
+            patch_call = {
+                "type": "apply_patch_call",
+                "call_id": "call_patch",
+                "operation": {
+                    "type": "update_file",
+                    "path": "work/draft.md",
+                    "diff": "@@\n-قديم\n+جديد\n",
+                },
+            }
+            return {
+                "text": "",
+                "output": [function_call, patch_call],
+                "function_calls": [function_call],
+                "apply_patch_calls": [patch_call],
+            }
+        return {
+            "text": "done",
+            "output": [{"type": "message", "role": "assistant", "content": "done"}],
+            "function_calls": [],
+        }
+
+    def execute_tool(name: str, arguments: str) -> str:
+        order.append(name)
+        return "قديم"
+
+    def execute_patch(call: dict) -> dict:
+        order.append("apply_patch")
+        return {"status": "failed", "output": "Invalid Context"}
+
+    text, _usages, steps = await run_task(
+        thread,
+        "Edit the draft.",
+        execute_tool=execute_tool,
+        execute_patch=execute_patch,
+        response_fn=fake_response,
+    )
+
+    assert text == "done"
+    assert steps == 2
+    assert order == ["read_file", "apply_patch"]
+    outputs = [item for item in thread["history"] if item.get("type") in {"function_call_output", "apply_patch_call_output"}]
+    assert outputs[0]["call_id"] == "call_fn"
+    assert outputs[1] == {
+        "type": "apply_patch_call_output",
+        "call_id": "call_patch",
+        "status": "failed",
+        "output": "Invalid Context",
+    }
+
+
+@pytest.mark.asyncio
+async def test_run_task_executes_patch_before_function_call_when_listed_first() -> None:
+    thread = create_thread("system prompt")
+    order: list[str] = []
+    calls = {"count": 0}
+
+    async def fake_response(*, instructions, history, tools):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            patch_call = {
+                "type": "apply_patch_call",
+                "call_id": "call_patch",
+                "operation": {"type": "create_file", "path": "work/a.md", "diff": "+a\n"},
+            }
+            function_call = {
+                "type": "function_call",
+                "call_id": "call_fn",
+                "name": "list_files",
+                "arguments": "{}",
+            }
+            return {
+                "text": "",
+                "output": [patch_call, function_call],
+                "function_calls": [function_call],
+                "apply_patch_calls": [patch_call],
+            }
+        return {
+            "text": "done",
+            "output": [{"type": "message", "role": "assistant", "content": "done"}],
+            "function_calls": [],
+        }
+
+    def execute_tool(name: str, arguments: str) -> str:
+        order.append(name)
+        return "ok"
+
+    def execute_patch(call: dict) -> dict:
+        order.append("apply_patch")
+        return {"status": "completed", "output": "Created work/a.md"}
+
+    text, _usages, steps = await run_task(
+        thread,
+        "Patch then list.",
+        execute_tool=execute_tool,
+        execute_patch=execute_patch,
+        response_fn=fake_response,
+    )
+
+    assert text == "done"
+    assert steps == 2
+    assert order == ["apply_patch", "list_files"]
+
+
+@pytest.mark.asyncio
+async def test_run_task_returns_failed_patch_output_when_executor_missing() -> None:
+    thread = create_thread("system prompt")
+    calls = {"count": 0}
+
+    async def fake_response(*, instructions, history, tools):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            patch_call = {
+                "type": "apply_patch_call",
+                "call_id": "call_patch",
+                "operation": {"type": "create_file", "path": "work/a.md", "diff": "+a\n"},
+            }
+            return {
+                "text": "",
+                "output": [patch_call],
+                "apply_patch_calls": [patch_call],
+            }
+        return {
+            "text": "stopped",
+            "output": [{"type": "message", "role": "assistant", "content": "stopped"}],
+            "function_calls": [],
+        }
+
+    text, _usages, steps = await run_task(
+        thread,
+        "Try to patch.",
+        response_fn=fake_response,
+    )
+
+    assert text == "stopped"
+    assert steps == 2
+    assert thread["history"][-2]["type"] == "apply_patch_call_output"
+    assert thread["history"][-2]["status"] == "failed"
+    assert thread["history"][-2]["call_id"] == "call_patch"

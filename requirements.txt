@@ -1,5 +1,6 @@
 openai>=2.26.0
 python-dotenv>=1.0.0
 llama-cloud>=2.8
+langsmith>=0.14.12
 pytest>=8.0.0
 pytest-asyncio>=0.24.0

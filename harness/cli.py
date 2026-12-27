@@ -19,7 +19,7 @@ from harness.agent import (
 from harness.config import load_settings
 from harness.llm import create_client
 from harness.parse import read_document
-from harness.plan import format_plan
+from harness.plan import format_plan, format_plan_update
 from harness.registry import create_registry, get_agent, register_agent, update_agent_status
 from harness.spawn import (
     add_agent_usage,
@@ -27,7 +27,8 @@ from harness.spawn import (
     shutdown_agents,
     total_usage,
 )
-from harness.tools import dispatch_tool, tools_for_role
+from harness.tools import dispatch_apply_patch, dispatch_tool, tools_for_role
+from harness.tracing import tracing_session, tracing_status
 from harness.workspace import prepare_workspace
 
 
@@ -62,9 +63,11 @@ async def run_cli(args: argparse.Namespace) -> None:
     print(f"Thread: {thread['id']}")
     print(f"Agent: {agent['agent_id']} parent=- task=main status={agent['status']}")
     print(f"Model: {settings['model']}")
+    print(f"Reasoning: {settings['reasoning_effort'] or 'default'}")
     print(f"Workspace: {workspace['root']}")
     print(f"Task: {settings['task_path']}")
     print(f"Max steps: {args.max_steps or settings['max_steps']}")
+    print(f"LangSmith: {tracing_status()}")
     print()
 
     runtime = {
@@ -76,41 +79,53 @@ async def run_cli(args: argparse.Namespace) -> None:
         "client": client,
         "model": settings["model"],
         "execute_tool_factory": _make_execute,
+        "execute_patch_factory": _make_execute_patch,
         "on_step_factory": _make_on_step,
     }
 
-    task_handle = asyncio.create_task(
-        run_task(
-            thread,
-            request,
-            client=client,
-            model=settings["model"],
-            tools=tools_for_role("main"),
-            execute_tool=_make_execute(runtime),
-            max_steps=args.max_steps or settings["max_steps"],
-            on_step=_make_on_step(runtime),
-            on_before_finish=lambda _text: collect_undelivered_children(runtime),
+    with tracing_session(
+        metadata={
+            "thread_id": thread["id"],
+            "model": settings["model"],
+            "reasoning_effort": settings["reasoning_effort"] or "default",
+            "agent_role": "main",
+        },
+        tags=["agentic-harness"],
+    ):
+        task_handle = asyncio.create_task(
+            run_task(
+                thread,
+                request,
+                client=client,
+                model=settings["model"],
+                tools=tools_for_role("main"),
+                execute_tool=_make_execute(runtime),
+                execute_patch=_make_execute_patch(runtime),
+                max_steps=args.max_steps or settings["max_steps"],
+                on_step=_make_on_step(runtime),
+                on_before_finish=lambda _text: collect_undelivered_children(runtime),
+                reasoning_effort=settings.get("reasoning_effort"),
+            )
         )
-    )
-    update_agent_status(
-        registry,
-        agent["agent_id"],
-        "running",
-        task_handle=task_handle,
-    )
-    agent["started_at"] = started
-    try:
-        text, _usages, steps = await task_handle
-        update_agent_status(registry, agent["agent_id"], "completed", result=text)
-    except asyncio.CancelledError:
-        update_agent_status(registry, agent["agent_id"], "cancelled", error="cancelled")
-        raise
-    except Exception as exc:
-        update_agent_status(registry, agent["agent_id"], "failed", error=str(exc))
-        raise
-    finally:
-        await shutdown_agents(registry)
-        agent["finished_at"] = time.perf_counter()
+        update_agent_status(
+            registry,
+            agent["agent_id"],
+            "running",
+            task_handle=task_handle,
+        )
+        agent["started_at"] = started
+        try:
+            text, _usages, steps = await task_handle
+            update_agent_status(registry, agent["agent_id"], "completed", result=text)
+        except asyncio.CancelledError:
+            update_agent_status(registry, agent["agent_id"], "cancelled", error="cancelled")
+            raise
+        except Exception as exc:
+            update_agent_status(registry, agent["agent_id"], "failed", error=str(exc))
+            raise
+        finally:
+            await shutdown_agents(registry)
+            agent["finished_at"] = time.perf_counter()
 
     elapsed = time.perf_counter() - started
     totals = total_usage(registry)
@@ -145,19 +160,51 @@ def _make_execute(runtime: dict):
     return execute
 
 
+def _make_execute_patch(runtime: dict):
+    async def execute_patch(call: dict) -> dict:
+        agent = get_agent(runtime["registry"], runtime["agent_id"])
+        operation = call.get("operation") if isinstance(call.get("operation"), dict) else {}
+        print(
+            f"[tool] agent={agent['agent_id']} parent={agent.get('parent_id') or '-'} "
+            f"task={agent.get('task_name') or '-'} name=apply_patch"
+        )
+        result = dispatch_apply_patch(call, runtime)
+        status = "success" if result.get("status") == "completed" else "failed"
+        print(
+            f"[patch] agent={agent['agent_id']} operation={result.get('operation') or operation.get('type') or '-'} "
+            f"path={result.get('path') or operation.get('path') or '-'} "
+            f"added={result.get('added', 0)} deleted={result.get('deleted', 0)} status={status}"
+        )
+        if result.get("status") != "completed":
+            print(f"[patch-error] {result.get('error') or result.get('output')}")
+        return result
+
+    return execute_patch
+
+
 def _make_on_step(runtime: dict):
     def on_step(step: int, result: dict) -> None:
         agent = get_agent(runtime["registry"], runtime["agent_id"])
-        calls = result.get("function_calls") or []
+        output = result.get("output") or []
+        names = []
+        for item in output:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "function_call":
+                names.append(item.get("name") or "?")
+            elif item.get("type") == "apply_patch_call":
+                names.append("apply_patch")
+        if not names:
+            names = [call.get("name") or "?" for call in (result.get("function_calls") or [])]
+            names.extend("apply_patch" for _ in (result.get("apply_patch_calls") or []))
         prefix = (
             f"[step {step}] agent={agent['agent_id']} "
             f"parent={agent.get('parent_id') or '-'} "
             f"task={agent.get('task_name') or '-'} "
             f"status={agent['status']}"
         )
-        if calls:
-            names = ", ".join(call.get("name") or "?" for call in calls)
-            print(f"{prefix} tool calls: {names}")
+        if names:
+            print(f"{prefix} tool calls: {', '.join(names)}")
         else:
             print(f"{prefix} final response")
         usage = result.get("usage")
@@ -203,7 +250,7 @@ def _cache_input_documents(workspace: dict, settings: dict) -> None:
 def _print_tool_details(name: str, arguments: str, run_state: dict) -> None:
     last = run_state.get("last_tool") or {}
     if name == "update_plan" and not last.get("error"):
-        print(format_plan(run_state.get("plan")))
+        print(format_plan_update(run_state.get("plan"), run_state.get("plan_explanation")))
         return
     if name in {"read_file", "write_file"}:
         path = last.get("path") or _argument_path(arguments)
@@ -213,6 +260,17 @@ def _print_tool_details(name: str, arguments: str, run_state: dict) -> None:
         if chars is not None:
             label = "read" if name == "read_file" else "wrote"
             print(f"[chars] {label}={chars}")
+        if name == "read_file" and last.get("partial"):
+            print(
+                f"[lines] {last.get('start_line')}-{last.get('end_line')} "
+                f"of {last.get('total_lines')} "
+                f"offset={last.get('offset')} limit={last.get('limit')}"
+            )
+    if name == "search_files":
+        print(
+            f"[search] query={last.get('query')!r} path={last.get('path')} "
+            f"matches={last.get('matches')} truncated={last.get('truncated')}"
+        )
     if last.get("error"):
         print(f"[tool-error] {last['error']}")
 

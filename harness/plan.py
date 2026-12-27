@@ -5,10 +5,18 @@ from __future__ import annotations
 PLAN_STATUSES = ("pending", "in_progress", "completed")
 
 
-def update_plan(run_state: dict, items: list[dict]) -> str:
+def update_plan(run_state: dict, items: list[dict], explanation: str | None = None) -> str:
     plan = normalize_plan(items)
     run_state["plan"] = plan
-    return format_plan(plan)
+    run_state["plan_explanation"] = normalize_explanation(explanation)
+    return format_plan_update(plan, run_state["plan_explanation"])
+
+
+def normalize_explanation(explanation: str | None) -> str | None:
+    if explanation is None:
+        return None
+    text = str(explanation).strip()
+    return text or None
 
 
 def normalize_plan(items: list[dict]) -> list[dict[str, str]]:
@@ -43,3 +51,10 @@ def format_plan(plan: list[dict[str, str]] | None) -> str:
     for index, item in enumerate(plan, start=1):
         lines.append(f"  {index}. [{item['status']}] {item['step']}")
     return "\n".join(lines)
+
+
+def format_plan_update(plan: list[dict[str, str]] | None, explanation: str | None = None) -> str:
+    plan_text = format_plan(plan)
+    if not explanation:
+        return plan_text
+    return f"[plan explanation]\n{explanation}\n\n{plan_text}"

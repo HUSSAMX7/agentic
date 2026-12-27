@@ -26,9 +26,11 @@ def sanitize_history(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
     cleaned = copy.deepcopy(history)
     pending_calls: set[str] = set()
     for item in cleaned:
-        if item.get("type") == "function_call" and item.get("call_id"):
+        if item.get("type") in {"function_call", "apply_patch_call"} and item.get("call_id"):
             pending_calls.add(item["call_id"])
-        elif item.get("type") == "function_call_output" and item.get("call_id"):
+        elif item.get("type") in {"function_call_output", "apply_patch_call_output"} and item.get(
+            "call_id"
+        ):
             pending_calls.discard(item["call_id"])
 
     if not pending_calls:
@@ -36,7 +38,7 @@ def sanitize_history(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
     trimmed: list[dict[str, Any]] = []
     for item in cleaned:
-        if item.get("type") == "function_call" and item.get("call_id") in pending_calls:
+        if item.get("type") in {"function_call", "apply_patch_call"} and item.get("call_id") in pending_calls:
             continue
         trimmed.append(item)
     return trimmed
@@ -63,11 +65,6 @@ def spawn_agent(runtime: dict, arguments: dict) -> str:
         raise ValueError("task_name is required.")
     if not message:
         raise ValueError("message is required.")
-
-    children = list_children(runtime["registry"], parent_id)
-    max_sub_agents = int(runtime["settings"].get("max_sub_agents", 3))
-    if len(children) >= max_sub_agents:
-        raise ValueError(f"Sub-agent limit reached ({max_sub_agents}).")
 
     instructions = compose_instructions(
         load_instructions(runtime["settings"]["sub_agent_path"]),
@@ -189,9 +186,11 @@ async def _run_child(runtime: dict, message: str) -> str:
             model=runtime.get("model"),
             tools=tools_for_role("sub"),
             execute_tool=runtime["execute_tool_factory"](runtime),
+            execute_patch=_child_patch_executor(runtime),
             response_fn=runtime.get("response_fn"),
             max_steps=int(runtime["settings"].get("sub_agent_max_steps", 16)),
             on_step=runtime["on_step_factory"](runtime),
+            reasoning_effort=runtime["settings"].get("reasoning_effort"),
         )
         update_agent_status(
             runtime["registry"],
@@ -222,6 +221,19 @@ async def _run_child(runtime: dict, message: str) -> str:
         agent["finished_at"] = time.perf_counter()
         _print_agent_event(agent, "failed")
         return ""
+
+
+def _child_patch_executor(runtime: dict):
+    factory = runtime.get("execute_patch_factory")
+    if factory is not None:
+        return factory(runtime)
+
+    async def execute_patch(call: dict) -> dict:
+        from harness.tools import dispatch_apply_patch
+
+        return dispatch_apply_patch(call, runtime)
+
+    return execute_patch
 
 
 def add_agent_usage(agent: dict, usages: list[dict[str, int]]) -> None:

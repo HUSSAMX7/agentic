@@ -12,10 +12,12 @@ from uuid import uuid4
 from openai import AsyncOpenAI
 
 from harness.llm import OnDelta, create_response, stream_response
+from harness.tracing import traceable
 
 StreamFn = Callable[..., Awaitable[tuple[str, dict[str, int] | None]]]
 ResponseFn = Callable[..., Awaitable[dict[str, Any]]]
 ToolFn = Callable[[str, str], Any]
+PatchFn = Callable[[dict[str, Any]], Any]
 FinishFn = Callable[[str], Awaitable[str | None]]
 
 
@@ -50,6 +52,7 @@ def create_thread(instructions: str) -> dict:
         "instructions": instructions,
         "history": [],
         "plan": [],
+        "plan_explanation": None,
     }
 
 
@@ -61,6 +64,7 @@ async def run_turn(
     model: str | None = None,
     stream_fn: StreamFn | None = None,
     on_delta: OnDelta | None = None,
+    reasoning_effort: str | None = None,
 ) -> tuple[str, dict[str, int] | None]:
     user_text = user_text.strip()
     if not user_text:
@@ -74,6 +78,7 @@ async def run_turn(
             model=model,
             stream_fn=stream_fn,
             on_delta=on_delta,
+            reasoning_effort=reasoning_effort,
         )
     except Exception:
         thread["history"].pop()
@@ -83,6 +88,7 @@ async def run_turn(
     return text, usage
 
 
+@traceable(name="run_task", run_type="chain")
 async def run_task(
     thread: dict,
     request: str,
@@ -91,10 +97,12 @@ async def run_task(
     model: str | None = None,
     tools: list[dict[str, Any]] | None = None,
     execute_tool: ToolFn | None = None,
+    execute_patch: PatchFn | None = None,
     response_fn: ResponseFn | None = None,
     max_steps: int = 16,
     on_step: Callable[[int, dict[str, Any]], None] | None = None,
     on_before_finish: FinishFn | None = None,
+    reasoning_effort: str | None = None,
 ) -> tuple[str, list[dict[str, int]], int]:
     request = request.strip()
     if not request:
@@ -111,6 +119,7 @@ async def run_task(
             model=model,
             tools=tools,
             response_fn=response_fn,
+            reasoning_effort=reasoning_effort,
         )
         thread["history"].extend(result["output"])
         if result.get("usage"):
@@ -118,8 +127,8 @@ async def run_task(
         if on_step is not None:
             on_step(step, result)
 
-        function_calls = result.get("function_calls") or []
-        if not function_calls:
+        actions = pending_tool_actions(result)
+        if not actions:
             text = result.get("text") or ""
             if on_before_finish is not None:
                 follow_up = await on_before_finish(text)
@@ -127,10 +136,41 @@ async def run_task(
                     thread["history"].append({"role": "user", "content": follow_up})
                     continue
             return text, usages, step
-        if execute_tool is None:
-            raise RuntimeError("The model requested a tool, but no tool executor is configured.")
 
-        for call in function_calls:
+        for call in actions:
+            call_type = call.get("type")
+            if call_type == "apply_patch_call":
+                if execute_patch is None:
+                    patch_result = {
+                        "status": "failed",
+                        "output": "Apply patch is not available for this agent.",
+                    }
+                else:
+                    patch_result = execute_patch(call)
+                    if inspect.isawaitable(patch_result):
+                        patch_result = await patch_result
+                status = "completed"
+                output = ""
+                if isinstance(patch_result, dict):
+                    status = str(patch_result.get("status") or "failed")
+                    output = str(patch_result.get("output") or "")
+                else:
+                    output = str(patch_result or "")
+                    status = "failed" if output.lower().startswith("patch failed") else "completed"
+                if status not in {"completed", "failed"}:
+                    status = "failed"
+                thread["history"].append(
+                    {
+                        "type": "apply_patch_call_output",
+                        "call_id": call.get("call_id"),
+                        "status": status,
+                        "output": output,
+                    }
+                )
+                continue
+
+            if execute_tool is None:
+                raise RuntimeError("The model requested a tool, but no tool executor is configured.")
             output = execute_tool(call.get("name") or "", call.get("arguments") or "{}")
             if inspect.isawaitable(output):
                 output = await output
@@ -146,6 +186,24 @@ async def run_task(
     raise RuntimeError(f"Task did not finish within {max_steps} model calls.")
 
 
+def pending_tool_actions(result: dict[str, Any]) -> list[dict[str, Any]]:
+    output = result.get("output") or []
+    actions = [
+        item
+        for item in output
+        if isinstance(item, dict) and item.get("type") in {"function_call", "apply_patch_call"}
+    ]
+    if actions:
+        return actions
+    function_calls = [
+        item for item in (result.get("function_calls") or []) if isinstance(item, dict)
+    ]
+    patch_calls = [
+        item for item in (result.get("apply_patch_calls") or []) if isinstance(item, dict)
+    ]
+    return [*function_calls, *patch_calls]
+
+
 async def _call_model(
     thread: dict,
     *,
@@ -153,6 +211,7 @@ async def _call_model(
     model: str | None,
     stream_fn: StreamFn | None,
     on_delta: OnDelta | None,
+    reasoning_effort: str | None = None,
 ) -> tuple[str, dict[str, int] | None]:
     history = list(thread["history"])
     if stream_fn is not None:
@@ -169,6 +228,7 @@ async def _call_model(
         instructions=thread["instructions"],
         history=history,
         on_delta=on_delta,
+        reasoning_effort=reasoning_effort,
     )
 
 
@@ -179,6 +239,7 @@ async def _call_response(
     model: str | None,
     tools: list[dict[str, Any]] | None,
     response_fn: ResponseFn | None,
+    reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
     history = list(thread["history"])
     if response_fn is not None:
@@ -195,4 +256,5 @@ async def _call_response(
         instructions=thread["instructions"],
         history=history,
         tools=tools,
+        reasoning_effort=reasoning_effort,
     )
