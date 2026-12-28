@@ -85,6 +85,20 @@ def spawn_agent(runtime: dict, arguments: dict) -> str:
         "agent_id": child["agent_id"],
         "role": "sub",
     }
+    factory = runtime.get("on_event_factory")
+    if factory is not None:
+        child_runtime["on_event"] = factory(child_runtime)
+    persist = child_runtime.get("on_event")
+    if persist is not None:
+        persist(
+            {
+                "kind": "agent_spawned",
+                "agent_id": child["agent_id"],
+                "parent_id": parent_id,
+                "task_name": task_name,
+                "role": "sub",
+            }
+        )
     handle = asyncio.create_task(_run_child(child_runtime, message))
     update_agent_status(
         runtime["registry"],
@@ -191,6 +205,7 @@ async def _run_child(runtime: dict, message: str) -> str:
             max_steps=int(runtime["settings"].get("sub_agent_max_steps", 16)),
             on_step=runtime["on_step_factory"](runtime),
             reasoning_effort=runtime["settings"].get("reasoning_effort"),
+            on_event=runtime.get("on_event"),
         )
         update_agent_status(
             runtime["registry"],

@@ -4,6 +4,7 @@
 .ocr_cache/
 .parse_cache/
 workspace/
+.sessions/
 __pycache__/
 *.py[cod]
 .pytest_cache/

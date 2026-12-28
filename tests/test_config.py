@@ -12,6 +12,7 @@ def test_load_settings_reads_required_env(monkeypatch: pytest.MonkeyPatch, tmp_p
     monkeypatch.delenv("MAX_STEPS", raising=False)
     monkeypatch.delenv("SUB_AGENT_MAX_STEPS", raising=False)
     monkeypatch.delenv("OPENAI_REASONING_EFFORT", raising=False)
+    monkeypatch.delenv("SESSIONS_DB", raising=False)
     instructions = tmp_path / "agent.md"
     instructions.write_text("hello", encoding="utf-8")
 
@@ -21,9 +22,11 @@ def test_load_settings_reads_required_env(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert settings["model"] == "gpt-test"
     assert settings["llama_parse_api_key"] == "llx-test"
     assert settings["instructions_path"] == instructions
-    assert settings["max_steps"] == 80
-    assert settings["sub_agent_max_steps"] == 80
+    assert settings["max_steps"] == 32
+    assert settings["sub_agent_max_steps"] == 16
     assert settings["reasoning_effort"] is None
+    assert settings["sessions_db"].name == "harness.db"
+    assert settings["chat_runtime_path"].name == "runtime_chat.md"
 
 
 def test_load_settings_reads_optional_reasoning_effort(

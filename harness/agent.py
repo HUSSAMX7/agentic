@@ -46,9 +46,9 @@ def build_task_request(task: str, extra_instructions: str = "") -> str:
     return "\n\n".join(sections)
 
 
-def create_thread(instructions: str) -> dict:
+def create_thread(instructions: str, thread_id: str | None = None) -> dict:
     return {
-        "id": str(uuid4()),
+        "id": thread_id or str(uuid4()),
         "instructions": instructions,
         "history": [],
         "plan": [],
@@ -103,12 +103,14 @@ async def run_task(
     on_step: Callable[[int, dict[str, Any]], None] | None = None,
     on_before_finish: FinishFn | None = None,
     reasoning_effort: str | None = None,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[str, list[dict[str, int]], int]:
     request = request.strip()
     if not request:
         raise ValueError("Task request is empty.")
 
     thread["history"].append({"role": "user", "content": request})
+    _emit_event(on_event, {"kind": "user_message", "content": request})
     usages: list[dict[str, int]] = []
 
     for step in range(1, max_steps + 1):
@@ -122,8 +124,12 @@ async def run_task(
             reasoning_effort=reasoning_effort,
         )
         thread["history"].extend(result["output"])
+        for item in result.get("output") or []:
+            if isinstance(item, dict):
+                _emit_event(on_event, {"kind": "model_item", "item": item, "step": step})
         if result.get("usage"):
             usages.append(result["usage"])
+            _emit_event(on_event, {"kind": "usage", "usage": result["usage"], "step": step})
         if on_step is not None:
             on_step(step, result)
 
@@ -134,7 +140,9 @@ async def run_task(
                 follow_up = await on_before_finish(text)
                 if follow_up:
                     thread["history"].append({"role": "user", "content": follow_up})
+                    _emit_event(on_event, {"kind": "user_message", "content": follow_up})
                     continue
+            _emit_event(on_event, {"kind": "final_response", "content": text})
             return text, usages, step
 
         for call in actions:
@@ -159,14 +167,14 @@ async def run_task(
                     status = "failed" if output.lower().startswith("patch failed") else "completed"
                 if status not in {"completed", "failed"}:
                     status = "failed"
-                thread["history"].append(
-                    {
-                        "type": "apply_patch_call_output",
-                        "call_id": call.get("call_id"),
-                        "status": status,
-                        "output": output,
-                    }
-                )
+                output_item = {
+                    "type": "apply_patch_call_output",
+                    "call_id": call.get("call_id"),
+                    "status": status,
+                    "output": output,
+                }
+                thread["history"].append(output_item)
+                _emit_event(on_event, {"kind": "tool_output", "item": output_item})
                 continue
 
             if execute_tool is None:
@@ -174,16 +182,24 @@ async def run_task(
             output = execute_tool(call.get("name") or "", call.get("arguments") or "{}")
             if inspect.isawaitable(output):
                 output = await output
-            thread["history"].append(
-                {
-                    "type": "function_call_output",
-                    "call_id": call.get("call_id"),
-                    "output": output,
-                }
-            )
+            output_item = {
+                "type": "function_call_output",
+                "call_id": call.get("call_id"),
+                "output": output,
+            }
+            thread["history"].append(output_item)
+            _emit_event(on_event, {"kind": "tool_output", "item": output_item})
         thread["completed_history"] = copy.deepcopy(thread["history"])
 
     raise RuntimeError(f"Task did not finish within {max_steps} model calls.")
+
+
+def _emit_event(
+    on_event: Callable[[dict[str, Any]], None] | None,
+    event: dict[str, Any],
+) -> None:
+    if on_event is not None:
+        on_event(event)
 
 
 def pending_tool_actions(result: dict[str, Any]) -> list[dict[str, Any]]:

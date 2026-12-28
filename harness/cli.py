@@ -8,27 +8,24 @@ import json
 import sys
 import time
 from pathlib import Path
+from uuid import uuid4
 
 from harness.agent import (
     build_task_request,
     compose_instructions,
-    create_thread,
     load_instructions,
-    run_task,
 )
+from harness.chat import run_chat
 from harness.config import load_settings
 from harness.llm import create_client
 from harness.parse import read_document
 from harness.plan import format_plan, format_plan_update
-from harness.registry import create_registry, get_agent, register_agent, update_agent_status
-from harness.spawn import (
-    add_agent_usage,
-    collect_undelivered_children,
-    shutdown_agents,
-    total_usage,
-)
-from harness.tools import dispatch_apply_patch, dispatch_tool, tools_for_role
-from harness.tracing import tracing_session, tracing_status
+from harness.registry import get_agent
+from harness.session import execute_turn, start_main_turn
+from harness.spawn import add_agent_usage, total_usage
+from harness.store import close_store, open_store
+from harness.tools import dispatch_apply_patch, dispatch_tool
+from harness.tracing import tracing_status
 from harness.workspace import prepare_workspace
 
 
@@ -42,8 +39,24 @@ def main() -> None:
 
 
 async def run_cli(args: argparse.Namespace) -> None:
-    started = time.perf_counter()
     settings = load_settings(task_path=args.task)
+    client = create_client(settings["api_key"])
+    if args.chat:
+        store = open_store(settings["sessions_db"])
+        try:
+            await run_chat(
+                settings=settings,
+                store=store,
+                client=client,
+                make_runtime=_make_runtime,
+                max_steps=args.max_steps or settings["max_steps"],
+                cache_inputs=_cache_input_documents,
+            )
+        finally:
+            close_store(store)
+        return
+
+    started = time.perf_counter()
     instructions = compose_instructions(
         load_instructions(settings["instructions_path"]),
         load_instructions(settings["runtime_path"]),
@@ -53,14 +66,24 @@ async def run_cli(args: argparse.Namespace) -> None:
     workspace = prepare_workspace(settings)
     _cache_input_documents(workspace, settings)
 
-    thread = create_thread(instructions)
-    registry = create_registry()
-    agent = register_agent(registry, thread, role="main", task_name="main")
-    client = create_client(settings["api_key"])
+    thread, registry, agent = start_main_turn(
+        instructions=instructions,
+        thread_id=str(uuid4()),
+    )
     request = build_task_request(task, extra)
+    runtime = _make_runtime(
+        registry=registry,
+        agent=agent,
+        thread=thread,
+        workspace=workspace,
+        settings=settings,
+        client=client,
+    )
+    runtime["turn_id"] = str(uuid4())
 
     print("Task run started.")
     print(f"Thread: {thread['id']}")
+    print(f"Turn: {runtime['turn_id']}")
     print(f"Agent: {agent['agent_id']} parent=- task=main status={agent['status']}")
     print(f"Model: {settings['model']}")
     print(f"Reasoning: {settings['reasoning_effort'] or 'default'}")
@@ -70,71 +93,22 @@ async def run_cli(args: argparse.Namespace) -> None:
     print(f"LangSmith: {tracing_status()}")
     print()
 
-    runtime = {
-        "registry": registry,
-        "agent_id": agent["agent_id"],
-        "role": "main",
-        "workspace": workspace,
-        "settings": settings,
-        "client": client,
-        "model": settings["model"],
-        "execute_tool_factory": _make_execute,
-        "execute_patch_factory": _make_execute_patch,
-        "on_step_factory": _make_on_step,
-    }
-
-    with tracing_session(
-        metadata={
-            "thread_id": thread["id"],
-            "model": settings["model"],
-            "reasoning_effort": settings["reasoning_effort"] or "default",
-            "agent_role": "main",
-        },
-        tags=["agentic-harness"],
-    ):
-        task_handle = asyncio.create_task(
-            run_task(
-                thread,
-                request,
-                client=client,
-                model=settings["model"],
-                tools=tools_for_role("main"),
-                execute_tool=_make_execute(runtime),
-                execute_patch=_make_execute_patch(runtime),
-                max_steps=args.max_steps or settings["max_steps"],
-                on_step=_make_on_step(runtime),
-                on_before_finish=lambda _text: collect_undelivered_children(runtime),
-                reasoning_effort=settings.get("reasoning_effort"),
-            )
-        )
-        update_agent_status(
-            registry,
-            agent["agent_id"],
-            "running",
-            task_handle=task_handle,
-        )
-        agent["started_at"] = started
-        try:
-            text, _usages, steps = await task_handle
-            update_agent_status(registry, agent["agent_id"], "completed", result=text)
-        except asyncio.CancelledError:
-            update_agent_status(registry, agent["agent_id"], "cancelled", error="cancelled")
-            raise
-        except Exception as exc:
-            update_agent_status(registry, agent["agent_id"], "failed", error=str(exc))
-            raise
-        finally:
-            await shutdown_agents(registry)
-            agent["finished_at"] = time.perf_counter()
+    result = await execute_turn(
+        runtime=runtime,
+        request=request,
+        max_steps=args.max_steps or settings["max_steps"],
+        persist=False,
+    )
 
     elapsed = time.perf_counter() - started
     totals = total_usage(registry)
     print()
     print(format_plan(thread.get("plan")))
     print()
-    print(text or "(empty response)")
+    print(result["text"] or "(empty response)")
     print()
-    print(f"Finished in {steps} model call(s).")
+    print(f"Turn: {result['turn_id']}")
+    print(f"Finished in {result['steps']} model call(s).")
     _print_registry_summary(registry)
     print(
         "[tokens] total "
@@ -144,6 +118,30 @@ async def run_cli(args: argparse.Namespace) -> None:
     )
     print(f"[time] {elapsed:.1f}s")
     print(f"Outputs: {workspace['outputs']}")
+
+
+def _make_runtime(
+    *,
+    registry: dict,
+    agent: dict,
+    thread: dict,
+    workspace: dict,
+    settings: dict,
+    client,
+) -> dict:
+    return {
+        "registry": registry,
+        "agent_id": agent["agent_id"],
+        "role": "main",
+        "thread": thread,
+        "workspace": workspace,
+        "settings": settings,
+        "client": client,
+        "model": settings["model"],
+        "execute_tool_factory": _make_execute,
+        "execute_patch_factory": _make_execute_patch,
+        "on_step_factory": _make_on_step,
+    }
 
 
 def _make_execute(runtime: dict):
@@ -216,11 +214,12 @@ def _make_on_step(runtime: dict):
 
 
 def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run the main agent on one task.")
+    parser = argparse.ArgumentParser(description="Run the main agent on one task or an interactive chat.")
     parser.add_argument("--task", type=Path, default=None, help="Markdown task file.")
     parser.add_argument("--extra", default="", help="Optional extra instructions.")
     parser.add_argument("--extra-file", type=Path, default=None, help="Optional extra instructions file.")
     parser.add_argument("--max-steps", type=int, default=None, help="Maximum model calls.")
+    parser.add_argument("--chat", action="store_true", help="Start interactive chat mode.")
     return parser.parse_args()
 
 

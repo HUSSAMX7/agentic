@@ -1,6 +1,7 @@
 from harness.agent import load_instructions
 from harness.config import (
     DEFAULT_INSTRUCTIONS_PATH,
+    DEFAULT_CHAT_RUNTIME_PATH,
     DEFAULT_RUNTIME_PATH,
     DEFAULT_SUB_AGENT_PATH,
     DEFAULT_TASK_PATH,
@@ -16,6 +17,8 @@ def test_main_agent_prompt_is_present_and_domain_specific() -> None:
     assert "التخطيط وإدارة التنفيذ" in text
     assert "استخدم حقل explanation لتوضيح السبب العملي" in text
     assert "تجاوز التخطيط الرسمي للمهام البسيطة والمباشرة." in text
+    assert "عند تعديل مستند موجود، افحص المحتوى الحالي ذي الصلة قبل إجراء التعديل." in text
+    assert "لا تفترض أن المحتوى الذي تتذكره يمثل آخر نسخة للملف." in text
 
 
 def test_runtime_and_task_prompts_are_present() -> None:
@@ -28,6 +31,10 @@ def test_runtime_and_task_prompts_are_present() -> None:
     assert "wait_agent" in runtime
     assert "apply_patch" in runtime
     assert "search_files" in runtime
+    chat_runtime = load_instructions(DEFAULT_CHAT_RUNTIME_PATH)
+    assert "طلب واحد دون محادثة تفاعلية" in runtime
+    assert "محادثة تفاعلية" in chat_runtime
+    assert "لا تعتمد على ملف مهمة ثابت" in chat_runtime
     assert task.strip()
 
 
